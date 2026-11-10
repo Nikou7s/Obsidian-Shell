@@ -168,7 +168,7 @@ The system prompt additionally instructs the model to: stay idempotent, back up 
 
 ### 1. Clone & Configure
 ```bash
-git clone https://github.com/YOUR_GITHUB_USERNAME/loglens-ai.git
+git clone https://github.com/Nikou7s/loglens-ai.git
 cd loglens-ai
 
 # Set your API Key
