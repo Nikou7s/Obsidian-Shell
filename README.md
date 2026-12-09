@@ -38,7 +38,7 @@ bash install.sh
 The installer sets up an isolated environment in `/opt/obsidian-shell`, registers the global `obsh` command and the `man obsh` page, and asks for your [Gemini API key](https://aistudio.google.com/apikey). Re-run it to update, or run `bash install.sh --uninstall` to remove.
 
 <details>
-<summary><b>Manual install (no system changes)</b></summary>
+<summary><b>Manual install</b></summary>
 
 ```bash
 git clone https://github.com/Nikou7s/Obsidian-Shell.git
@@ -48,6 +48,14 @@ python3 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt
 chmod +x obsh
 ./obsh
+```
+
+**Optional: make `obsh` available everywhere, with its man page:**
+
+```bash
+sudo ln -sf "$(pwd)/obsh" /usr/local/bin/obsh
+sudo install -Dm644 obsh.1 /usr/local/share/man/man1/obsh.1
+sudo mandb -q /usr/local/share/man
 ```
 
 Requires Linux and Python 3.9+.
