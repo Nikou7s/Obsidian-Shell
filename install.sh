@@ -1,295 +1,240 @@
 #!/usr/bin/env bash
-# ============================================================
-# OBSIDIAN SHELL - SYSTEM-WIDE LINUX INSTALLER
-# https://github.com/Nikou7s/Obsidian-Shell
-#
-#   ./install.sh               install, or update an existing install
-#   ./install.sh --uninstall   remove (keeps your API key config)
-# ============================================================
-
+# Obsidian Shell installer — https://github.com/Nikou7s/Obsidian-Shell
+# Usage: bash install.sh [--system | --user | --dir PATH] [--yes] [--uninstall]
 set -Eeuo pipefail
 
-REPO_URL="https://github.com/Nikou7s/Obsidian-Shell.git"
-APP_DIR="/opt/obsidian-shell"
-VENV_PY="$APP_DIR/.venv/bin/python"
-REQ_STAMP="$APP_DIR/.venv/.requirements.sha256"
-BIN_FILE="/usr/local/bin/obsh"
-MAN_ROOT="/usr/local/share/man"
-MAN_DIR="$MAN_ROOT/man1"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/obsh"
-ENV_FILE="$CONFIG_DIR/.env"
+REPO="https://github.com/Nikou7s/Obsidian-Shell.git"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+SYSTEM_DIR="/opt/obsidian-shell" USER_DIR="$DATA/obsidian-shell"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/obsh"
+ENV_FILE="$CONF/.env" MANIFEST="$CONF/install.env" MARK="# obsidian-shell-launcher"
 
-if [[ -t 1 ]]; then
-    GREEN=$'\033[0;32m' RED=$'\033[0;31m' YELLOW=$'\033[1;33m' CYAN=$'\033[0;36m' RESET=$'\033[0m'
-else
-    GREEN="" RED="" YELLOW="" CYAN="" RESET=""
-fi
+G= R= Y= C= N=
+[[ -t 1 ]] && G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' C=$'\e[36m' N=$'\e[0m'
+log()  { printf '%s[%s]%s %s\n' "$1" "$2" "$N" "$3"; }
+info() { log "$C" INFO "$1"; }
+ok()   { log "$G" OK "$1"; }
+warn() { log "$Y" WARNING "$1"; }
+die()  { log "$R" ERROR "$1" >&2; exit 1; }
+trap 'die "Failed near line $LINENO."' ERR
 
-info()    { printf '%s[INFO]%s %s\n'    "$CYAN"   "$RESET" "$1"; }
-success() { printf '%s[OK]%s %s\n'      "$GREEN"  "$RESET" "$1"; }
-warn()    { printf '%s[WARNING]%s %s\n' "$YELLOW" "$RESET" "$1"; }
-error()   { printf '%s[ERROR]%s %s\n'   "$RED"    "$RESET" "$1" >&2; exit 1; }
+# --- Options ------------------------------------------------
+START="$(pwd 2>/dev/null || echo "$HOME")"
+MODE= CUSTOM= YES=0 UNINSTALL=0
+while (( $# )); do
+    case "$1" in
+        --system|--user) MODE="${1#--}" ;;
+        --dir)     [[ $# -ge 2 ]] || die "--dir needs a path."; MODE=custom CUSTOM="$2"; shift ;;
+        --dir=*)   MODE=custom CUSTOM="${1#*=}" ;;
+        -y|--yes)  YES=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        -h|--help) echo "Usage: bash install.sh [--system | --user | --dir PATH] [--yes] [--uninstall]"; exit ;;
+        *) die "Unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+(( EUID )) || die "Run as a normal user; sudo is used only when needed."
+cd "$HOME" 2>/dev/null || cd /   # nothing below depends on where the script was started
 
-trap 'error "Installation failed near line $LINENO."' ERR
+# --- Helpers ------------------------------------------------
+abspath()    { local p="${1/#\~/$HOME}"; [[ $p == /* ]] || p="$START/$p"; realpath -m -- "$p"; }
+needs_root() { local p="$1"; while [[ ! -e $p ]]; do p="$(dirname -- "$p")"; done; [[ ! -w $p ]]; }
+own()        { if (( ROOT )); then sudo "$@"; else "$@"; fi; }
+pip_()       { own env PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore "$PY" -m pip -q "$@"; }
 
-# Quiet, lean pip running inside the app's virtual environment.
-vpip() {
-    sudo env PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore \
-        "$VENV_PY" -m pip "$@"
+SUDO_OK=0
+get_sudo() {
+    (( SUDO_OK )) && return
+    command -v sudo >/dev/null || die "sudo is required here. Use --user to install without it."
+    sudo -v; SUDO_OK=1
+    ( while kill -0 $$ 2>/dev/null; do sudo -n true; sleep 50; done ) 2>/dev/null &
+    trap "kill $! 2>/dev/null || true" EXIT
 }
 
-# ------------------------------------------------------------
-# 1. Privileges (+ keep sudo alive during long installs)
-# ------------------------------------------------------------
+set_paths() {
+    case "$MODE" in
+        system) APP="$SYSTEM_DIR" ;;
+        user)   APP="$USER_DIR" ;;
+        custom) APP="$(abspath "$CUSTOM")" ;;
+    esac
+    # A custom folder that already holds other files gets an obsidian-shell subfolder.
+    if [[ $MODE == custom && -d $APP && ! -d $APP/.git && -n "$(ls -A -- "$APP" 2>/dev/null)" ]]; then
+        APP="$APP/obsidian-shell"
+    fi
+    if needs_root "$APP"; then ROOT=1 BIN_DIR=/usr/local/bin MAN_ROOT=/usr/local/share/man
+    else ROOT=0 BIN_DIR="$HOME/.local/bin" MAN_ROOT="$DATA/man"; fi
+    BIN="$BIN_DIR/obsh" MAN="$MAN_ROOT/man1/obsh.1" PY="$APP/.venv/bin/python"
+}
 
-[[ "$EUID" -ne 0 ]] || error "Run this installer as a normal user, not root."
-command -v sudo >/dev/null 2>&1 || error "sudo is required."
+# --- Uninstall ----------------------------------------------
+if (( UNINSTALL )); then
+    if [[ -n $MODE ]]; then set_paths
+    elif [[ -f $MANIFEST ]]; then
+        source "$MANIFEST"; MODE=custom CUSTOM="$OBSH_APP_DIR"; set_paths
+        BIN="$OBSH_BIN" MAN="$OBSH_MAN"
+    else die "No install record found. Use --uninstall with --system, --user or --dir PATH."; fi
 
-case "${1:-}" in
-    "" ) ;;
-    --uninstall )
-        sudo -v
-        sudo rm -rf -- "$APP_DIR"
-        sudo rm -f -- "$BIN_FILE" "$MAN_DIR/obsh.1"
-        success "Obsidian Shell removed."
-        info "Your API key config was kept in $CONFIG_DIR (delete it manually if you want)."
-        exit 0
-        ;;
-    * ) error "Unknown option: $1 (use --uninstall or no arguments)" ;;
-esac
-
-sudo -v
-( while kill -0 "$$" 2>/dev/null; do sudo -n true; sleep 50; done ) 2>/dev/null &
-KEEPALIVE_PID=$!
-trap 'kill "$KEEPALIVE_PID" 2>/dev/null || true' EXIT
-
-# ------------------------------------------------------------
-# 2. Bootstrap prerequisites (git + Python 3.9+ with venv)
-#    The full system scan runs later via system_scanner.py,
-#    which itself needs git (to clone) and Python (to run).
-# ------------------------------------------------------------
-
-PKG=""
-for candidate in apt-get dnf pacman zypper; do
-    if command -v "$candidate" >/dev/null 2>&1; then PKG="$candidate"; break; fi
-done
-
-MISSING=()
-command -v git >/dev/null 2>&1 || MISSING+=(git)
-if ! command -v python3 >/dev/null 2>&1; then
-    [[ "$PKG" == pacman ]] && MISSING+=(python) || MISSING+=(python3)
-fi
-if [[ "$PKG" == apt-get ]] && ! python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then
-    MISSING+=(python3-venv)
+    case "$APP" in /|/usr|/usr/local|/opt|/home|"$HOME") die "Refusing to remove $APP." ;; esac
+    [[ ! -d $APP || ( -f $APP/agent.py && -d $APP/.git ) ]] ||
+        die "$APP doesn't look like an Obsidian Shell install. Nothing removed."
+    (( ROOT )) && get_sudo
+    if [[ -L $BIN && "$(readlink -f -- "$BIN")" == "$APP"/* ]] || grep -qsF "$MARK" "$BIN"; then
+        own rm -f -- "$BIN"
+    fi
+    own rm -f -- "$MAN"
+    own rm -rf -- "$APP"
+    rm -f -- "$MANIFEST"
+    ok "Removed $APP. Your API key is kept in $ENV_FILE."
+    exit
 fi
 
-if (( ${#MISSING[@]} > 0 )); then
-    [[ -n "$PKG" ]] || error "Missing ${MISSING[*]} and no supported package manager found. Install them manually."
-    info "Installing prerequisites: ${MISSING[*]}"
+# --- 1. Location --------------------------------------------
+if [[ -z $MODE ]]; then
+    MODE=system
+    if (( ! YES )) && [[ -r /dev/tty ]]; then
+        printf '\nWhere should Obsidian Shell be installed?\n  1) System-wide  %s (sudo, all users)\n  2) Just for me  %s (no sudo)\n  3) Custom location\nChoice [1]: ' \
+            "$SYSTEM_DIR" "$USER_DIR" >/dev/tty
+        read -r c </dev/tty || c=
+        case "${c:-1}" in
+            1) ;;
+            2) MODE=user ;;
+            3) MODE=custom; printf 'Directory: ' >/dev/tty; read -r CUSTOM </dev/tty || CUSTOM=
+               [[ -n $CUSTOM ]] || die "No directory given." ;;
+            *) die "Invalid choice: $c" ;;
+        esac
+    fi
+fi
+set_paths
+(( ROOT )) && get_sudo
+info "Installing to $APP"
+
+# --- 2. Prerequisites (git + Python 3.9+ with venv) ---------
+PKG="$(for p in apt-get dnf pacman zypper; do command -v "$p" >/dev/null && { echo "$p"; break; }; done || true)"
+MISS=()
+command -v git >/dev/null || MISS+=(git)
+command -v python3 >/dev/null || MISS+=("$([[ $PKG == pacman ]] && echo python || echo python3)")
+[[ $PKG == apt-get ]] && ! python3 -c 'import venv, ensurepip' 2>/dev/null && MISS+=(python3-venv)
+
+if (( ${#MISS[@]} )); then
+    [[ -n $PKG ]] || die "Please install: ${MISS[*]}"
+    get_sudo
+    info "Installing ${MISS[*]}..."
     case "$PKG" in
-        apt-get) sudo apt-get update -qq
-                 sudo apt-get install -y -qq --no-install-recommends "${MISSING[@]}" ;;
-        dnf)     sudo dnf install -y -q "${MISSING[@]}" ;;
-        pacman)  sudo pacman -S --needed --noconfirm "${MISSING[@]}" ;;
-        zypper)  sudo zypper -q --non-interactive install "${MISSING[@]}" ;;
+        apt-get) sudo apt-get update -qq; sudo apt-get install -yqq --no-install-recommends "${MISS[@]}" ;;
+        dnf)     sudo dnf install -yq "${MISS[@]}" ;;
+        pacman)  sudo pacman -S --needed --noconfirm "${MISS[@]}" ;;
+        zypper)  sudo zypper -n -q install "${MISS[@]}" ;;
     esac
 fi
+command -v git >/dev/null && python3 -c 'import sys, venv, ensurepip; sys.exit(sys.version_info < (3, 9))' 2>/dev/null ||
+    die "Obsidian Shell needs git and Python 3.9+ with venv support."
 
-command -v git >/dev/null 2>&1     || error "git is missing."
-command -v python3 >/dev/null 2>&1 || error "Python 3 is missing."
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || error "Python 3.9 or newer is required."
-python3 -c 'import venv, ensurepip' >/dev/null 2>&1 || error "Python venv support is unavailable."
-success "Prerequisites ready."
-
-# ------------------------------------------------------------
-# 3. Clone or update the repository
-# ------------------------------------------------------------
-
-if [[ -d "$APP_DIR/.git" ]]; then
-    info "Existing installation found. Updating..."
-    sudo git -C "$APP_DIR" pull --ff-only -q
-elif [[ -e "$APP_DIR" ]]; then
-    error "$APP_DIR exists but is not a Git repository. Refusing to overwrite."
+# --- 3. Download or update ----------------------------------
+own mkdir -p -- "$(dirname -- "$APP")"
+if [[ -d $APP/.git ]]; then
+    info "Updating existing installation..."; own git -C "$APP" pull -q --ff-only
+elif [[ -n "$(ls -A -- "$APP" 2>/dev/null)" ]]; then
+    die "$APP is not empty. Choose another location."
 else
-    info "Downloading Obsidian Shell..."
-    sudo git clone -q --depth 1 "$REPO_URL" "$APP_DIR"
+    info "Downloading..."; own git clone -q --depth 1 "$REPO" "$APP"
 fi
-
-for FILE in agent.py system_scanner.py requirements.txt; do
-    [[ -f "$APP_DIR/$FILE" ]] || error "Missing project file: $FILE"
+for f in agent.py system_scanner.py requirements.txt; do
+    [[ -f $APP/$f ]] || die "Missing $f in download."
 done
-success "Source ready."
 
-# ------------------------------------------------------------
-# 4. Virtual environment + dependencies (skipped if unchanged)
-# ------------------------------------------------------------
-
-FRESH_VENV=0
-if [[ ! -x "$VENV_PY" ]] || ! "$VENV_PY" -c '' >/dev/null 2>&1; then
+# --- 4. Virtual environment + dependencies (only when changed)
+FRESH=0
+if ! "$PY" -c '' 2>/dev/null; then
     info "Creating virtual environment..."
-    sudo rm -rf -- "$APP_DIR/.venv"
-    sudo python3 -m venv "$APP_DIR/.venv"
-    FRESH_VENV=1
+    own rm -rf -- "$APP/.venv"; own python3 -m venv "$APP/.venv"; FRESH=1
 fi
-
-REQ_HASH="$(sha256sum "$APP_DIR/requirements.txt" | cut -d' ' -f1)"
-
-if [[ "$FRESH_VENV" -eq 1 || "$(cat "$REQ_STAMP" 2>/dev/null)" != "$REQ_HASH" ]]; then
-    # Size the resource check to what's actually being installed.
-    NEED_MB=600
-    if grep -qiE '^\s*(streamlit|pandas|pyarrow)' "$APP_DIR/requirements.txt"; then
-        NEED_MB=1500
-    fi
-    FREE_MB="$(df -Pm "$APP_DIR" | awk 'NR==2 {print $4}')"
-    RAM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)"
-    (( FREE_MB >= NEED_MB )) || error "Need about ${NEED_MB} MB free near $APP_DIR, only ${FREE_MB} MB available."
-    if (( RAM_MB < 1024 )); then
-        warn "Low RAM (${RAM_MB} MB). If the install is killed, add swap and re-run."
-    fi
-
-    if [[ "$FRESH_VENV" -eq 1 ]]; then
-        vpip install -q --no-cache-dir --upgrade pip
-    fi
-
-    info "Installing dependencies (this can take a minute)..."
-    vpip install -q --no-cache-dir --prefer-binary -r "$APP_DIR/requirements.txt"
-    vpip check >/dev/null || error "Dependency conflict detected. Run: $VENV_PY -m pip check"
-    printf '%s\n' "$REQ_HASH" | sudo tee "$REQ_STAMP" >/dev/null
-    success "Dependencies installed."
+STAMP="$APP/.venv/.req.sha256"
+HASH="$(sha256sum "$APP/requirements.txt" | cut -d' ' -f1)"
+if (( FRESH )) || [[ "$(cat "$STAMP" 2>/dev/null)" != "$HASH" ]]; then
+    need=600
+    grep -qiE '^\s*(streamlit|pandas|pyarrow)' "$APP/requirements.txt" && need=1500
+    free="$(df -Pm "$APP" | awk 'NR==2 {print $4}')"
+    (( free >= need )) || die "Need about ${need} MB free near $APP (have ${free} MB)."
+    (( $(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) >= 1024 )) || warn "Low RAM: add swap if the install gets killed."
+    (( FRESH )) && pip_ install --no-cache-dir -U pip
+    info "Installing dependencies..."
+    pip_ install --no-cache-dir --prefer-binary -r "$APP/requirements.txt"
+    pip_ check >/dev/null || die "Dependency conflict. Run: $PY -m pip check"
+    echo "$HASH" | own tee "$STAMP" >/dev/null
 else
-    success "Dependencies unchanged. Skipping install."
+    ok "Dependencies up to date."
 fi
+own "$PY" -m compileall -q -l "$APP" >/dev/null   # faster startup where __pycache__ isn't writable
 
-# Precompile app code: users can't write __pycache__ in /opt,
-# so without this Python recompiles agent.py on every launch.
-sudo "$VENV_PY" -m compileall -q -l "$APP_DIR" >/dev/null
-
-# ------------------------------------------------------------
-# 5. System scan (same telemetry obsh uses at runtime)
-# ------------------------------------------------------------
-
-info "Scanning this system with system_scanner.py..."
-"$VENV_PY" - "$APP_DIR" <<'PY' || warn "System scanner failed. obsh will fall back to its own detection."
-import sys
-sys.path.insert(0, sys.argv[1])
+# --- 5. System scan (same telemetry obsh uses) --------------
+"$PY" - "$APP" <<'PY' || warn "system_scanner.py failed; obsh will use its own detection."
+import sys; sys.path.insert(0, sys.argv[1])
 from system_scanner import get_system_telemetry
-
 t = get_system_telemetry() or {}
-pms = [p for p in (t.get("package_managers") or [])
-       if isinstance(p, str) and p not in ("bash", "standard")]
-rows = [
-    ("OS", f"{t.get('os_name', 'unknown')} ({t.get('architecture', '?')})"),
-    ("Kernel", t.get("kernel", "?")),
-    ("Package tools", ", ".join(pms) or "none detected"),
-]
-for key, value in rows:
-    print(f"    {key:<14}: {value}")
+pm = ", ".join(p for p in t.get("package_managers") or [] if p not in ("bash", "standard")) or "none detected"
+print(f"    {t.get('os_name', '?')} ({t.get('architecture', '?')}) | kernel {t.get('kernel', '?')} | packages: {pm}")
 PY
 
-# ------------------------------------------------------------
-# 6. Per-user Gemini API key
-# ------------------------------------------------------------
-
-mkdir -p "$CONFIG_DIR"
-chmod 700 "$CONFIG_DIR"
-
-if [[ -f "$ENV_FILE" ]]; then
+# --- 6. API key ---------------------------------------------
+mkdir -p "$CONF" && chmod 700 "$CONF"
+if [[ -f $ENV_FILE ]]; then
     chmod 600 "$ENV_FILE"
-    success "Existing API key config kept."
 else
-    API_KEY="${GEMINI_API_KEY:-}"
-    if [[ -z "$API_KEY" && -r /dev/tty ]]; then
-        printf 'Enter your Gemini API key (input hidden, Enter to skip): ' >/dev/tty
-        IFS= read -rs API_KEY </dev/tty || true
-        printf '\n' >/dev/tty
+    KEY="${GEMINI_API_KEY:-}"
+    if [[ -z $KEY && -r /dev/tty ]]; then
+        printf 'Gemini API key (hidden, Enter to skip): ' >/dev/tty
+        read -rs KEY </dev/tty || KEY=
+        echo >/dev/tty
     fi
-    if [[ -n "$API_KEY" ]]; then
-        ( umask 077; printf 'GEMINI_API_KEY=%q\n' "$API_KEY" > "$ENV_FILE" )
-        success "API key saved."
+    if [[ -n $KEY ]]; then
+        (umask 077; printf 'GEMINI_API_KEY=%q\n' "$KEY" >"$ENV_FILE"); ok "API key saved."
     else
-        warn "No API key set. Add GEMINI_API_KEY=... to $ENV_FILE later."
+        warn "No API key yet. Add GEMINI_API_KEY=... to $ENV_FILE"
     fi
-    unset API_KEY
+    unset KEY
 fi
 
-# ------------------------------------------------------------
-# 7. Global obsh command
-# ------------------------------------------------------------
-
-sudo tee "$BIN_FILE" >/dev/null <<'LAUNCHER'
+# --- 7. obsh command + manual page --------------------------
+own mkdir -p -- "$BIN_DIR"
+own tee "$BIN" >/dev/null <<EOF
 #!/usr/bin/env bash
-APP_DIR="/opt/obsidian-shell"
-ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/obsh/.env"
+$MARK
+APP=$(printf %q "$APP")
+CFG="\${XDG_CONFIG_HOME:-\$HOME/.config}/obsh/.env"
+[[ -f \$CFG ]] && { set -a; . "\$CFG"; set +a; }
+if [[ -z "\${GEMINI_API_KEY:-}\${GOOGLE_API_KEY:-}" && " \$* " != *" -h "* && " \$* " != *" --help "* ]]; then
+    echo "obsh: no Gemini API key. Add GEMINI_API_KEY=... to \$CFG" >&2; exit 1
+fi
+exec "\$APP/.venv/bin/python" "\$APP/agent.py" "\$@"
+EOF
+own chmod 755 "$BIN"
 
-[[ -x "$APP_DIR/.venv/bin/python" ]] || {
-    echo "obsh: installation is incomplete. Re-run the installer." >&2
-    exit 1
-}
-
-if [[ -f "$ENV_FILE" ]]; then
-    set -a; source "$ENV_FILE"; set +a
+if [[ -f $APP/obsh.1 ]]; then
+    d="${MAN%/*}"
+    [[ -e $d && ! -d $d ]] && own mv -- "$d" "$d.bak.$(date +%s)"   # stray file where man1/ should be
+    own install -Dm644 "$APP/obsh.1" "$MAN"
+    command -v mandb >/dev/null && { own mandb -q "$MAN_ROOT" >/dev/null 2>&1 || true; }
 fi
 
-if [[ -z "${GEMINI_API_KEY:-}${GOOGLE_API_KEY:-}" && " $* " != *" -h "* && " $* " != *" --help "* ]]; then
-    echo "obsh: no Gemini API key. Add GEMINI_API_KEY=... to $ENV_FILE" >&2
-    exit 1
-fi
-
-exec "$APP_DIR/.venv/bin/python" "$APP_DIR/agent.py" "$@"
-LAUNCHER
-sudo chmod 755 "$BIN_FILE"
-success "Command registered: obsh"
-
-# ------------------------------------------------------------
-# 8. Manual page (re-indexes only /usr/local, not the whole system)
-# ------------------------------------------------------------
-
-if [[ -f "$APP_DIR/obsh.1" ]]; then
-    if [[ -e "$MAN_DIR" && ! -d "$MAN_DIR" ]]; then
-        warn "$MAN_DIR is a file, not a folder. Moving it aside."
-        sudo mv -- "$MAN_DIR" "$MAN_DIR.bak.$(date +%s)"
-    fi
-    sudo install -Dm644 "$APP_DIR/obsh.1" "$MAN_DIR/obsh.1"
-    if command -v mandb >/dev/null 2>&1; then
-        sudo mandb -q "$MAN_ROOT" >/dev/null 2>&1 || true
-    fi
-    success "Manual page installed."
-fi
-
-# ------------------------------------------------------------
-# 9. Lightweight verification (checks, doesn't import heavy libs)
-# ------------------------------------------------------------
-
-"$VENV_PY" - <<'PY' || error "Core dependency google-genai is missing."
-import importlib.util, sys
-try:
-    ok = importlib.util.find_spec("google.genai") is not None
-except ModuleNotFoundError:
-    ok = False
-sys.exit(0 if ok else 1)
-PY
-[[ -x "$BIN_FILE" ]] || error "CLI registration failed."
-
-# ------------------------------------------------------------
-# Done
-# ------------------------------------------------------------
+# --- 8. Verify + record -------------------------------------
+"$PY" -c 'import importlib.util as u; u.find_spec("google.genai") or exit(1)' 2>/dev/null ||
+    die "google-genai did not install correctly."
+(umask 077; printf 'OBSH_APP_DIR=%q\nOBSH_BIN=%q\nOBSH_MAN=%q\n' "$APP" "$BIN" "$MAN" >"$MANIFEST")
 
 cat <<EOF
 
-======================================================
-       OBSIDIAN SHELL INSTALLED SUCCESSFULLY
-======================================================
+${G}Obsidian Shell installed.${N}
+  App:      $APP
+  Command:  $BIN
+  API key:  $ENV_FILE
 
-  Application : $APP_DIR
-  CLI         : $BIN_FILE
-  API config  : $ENV_FILE
-  Manual      : man obsh
+  Start:  obsh          Dry run:  obsh -n "..."     Manual:  man obsh
+  Update: re-run this installer
+  Remove: bash $APP/install.sh --uninstall
 
-  Start:        obsh
-  Single-shot:  obsh "check my disk usage"
-  Dry run:      obsh -n "check running services"
-  Update:       re-run this installer
-  Remove:       ./install.sh --uninstall
-
-======================================================
 EOF
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) warn "$BIN_DIR is not on your PATH. Add this to ~/.bashrc or ~/.zshrc:"
+       echo "    export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac
