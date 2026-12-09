@@ -221,17 +221,6 @@ chmod +x obsh
 ```bash
 ./obsh -n "wipe /dev/sdb"
 ```
-
-### 4. Optional: Run the Web Dashboard
-
-If you want to use the visual drag-and-drop log analyzer, launch the containerized web app:
-
-```bash
-docker compose up --build
-```
-
-Navigate to **http://localhost:8501**.
-
 ---
 
 ## 🎛 Usage Reference
