@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LogLens AI - autonomous sysadmin & security copilot for the terminal."""
+"""Obsidian Shell (obsh) - autonomous sysadmin & security copilot for the terminal."""
 from __future__ import annotations
 
 import argparse
@@ -36,7 +36,7 @@ except Exception:
 
 # ───────────────────────────── Config ─────────────────────────────
 DEFAULT_MODELS = ["gemini-4-argon", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"]
-MODELS = [m.strip() for m in os.environ.get("LOGLENS_MODELS", "").split(",") if m.strip()] or DEFAULT_MODELS
+MODELS = [m.strip() for m in os.environ.get("OBSH_MODELS", "").split(",") if m.strip()] or DEFAULT_MODELS
 TEMPERATURE = 0.1
 REQUEST_TIMEOUT_MS = 45_000
 QUOTA_COOLDOWN_S = 60
@@ -44,8 +44,8 @@ MAX_HISTORY_MSGS = 16
 MAX_FIX_ROUNDS = 3
 OUTPUT_TAIL_CHARS = 3500
 RAW_TAIL_BYTES = 16_384
-HISTORY_FILE = Path.home() / ".loglens_history"
-AUDIT_FILE = Path.home() / ".loglens_audit.log"
+HISTORY_FILE = Path.home() / ".obsh_history"
+AUDIT_FILE = Path.home() / ".obsh_audit.log"
 
 DIAGNOSE_QUERY = ("The previous command failed. Diagnose the cause from the output and propose a corrected "
                   "command. Do not repeat the same command unchanged.")
@@ -58,15 +58,76 @@ def _sgr(code: int) -> str:
     return f"\033[{code}m" if USE_COLOR else ""
 
 
+def _fg256(n: int) -> str:
+    return f"\033[38;5;{n}m" if USE_COLOR else ""
+
+
 c_cyan, c_green, c_yellow, c_red, c_magenta = _sgr(96), _sgr(92), _sgr(93), _sgr(91), _sgr(95)
-c_bold, c_dim, c_reset = _sgr(1), _sgr(2), _sgr(0)
+c_bold, c_dim, c_italic, c_reset = _sgr(1), _sgr(2), _sgr(3), _sgr(0)
 c_clear_line = "\033[K" if sys.stdout.isatty() else ""
 
-BANNER = f"""{c_cyan}{c_bold}
- █░░ █▀█ █▀▀ █░░ █▀▀ █▄░█ █▀
- █▄▄ █▄█ █▄█ █▄▄ ██▄ █░▀█ ▄█  {c_yellow}AI Copilot{c_reset}
-{c_dim} Autonomous SysAdmin & Security Terminal Agent{c_reset}
-"""
+# ───────────────────────────── Logo ─────────────────────────────
+# Volcanic-glass theme: a faceted obsidian shard beside carved block letters,
+# shaded top-to-bottom from a pale glint into deep violet, with darker bevel edges.
+_SHARD = [
+    "   ╱╲   ",
+    "  ╱░▓╲  ",
+    " ╱░▓▓█╲ ",
+    " ╲▒▓██╱ ",
+    "  ╲▓█╱  ",
+    "   ╲╱   ",
+]
+_GLYPHS = {
+    "O": [" ██████╗ ", "██╔═══██╗", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "],
+    "B": ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔══██╗", "██████╔╝", "╚═════╝ "],
+    "S": ["███████╗", "██╔════╝", "███████╗", "╚════██║", "███████║", "╚══════╝"],
+    "I": ["██╗", "██║", "██║", "██║", "██║", "╚═╝"],
+    "D": ["██████╗ ", "██╔══██╗", "██║  ██║", "██║  ██║", "██████╔╝", "╚═════╝ "],
+    "A": [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+    "N": ["███╗   ██╗", "████╗  ██║", "██╔██╗ ██║", "██║╚██╗██║", "██║ ╚████║", "╚═╝  ╚═══╝"],
+}
+_COMPACT = [
+    "╱╲ █▀█ █▄▄ █▀ █ █▀▄ █ ▄▀█ █▄░█   █▀ █░█ █▀▀ █░░ █░░",
+    "╲╱ █▄█ █▄█ ▄█ █ █▄▀ █ █▀█ █░▀█   ▄█ █▀█ ██▄ █▄▄ █▄▄",
+]
+_EDGE_CHARS = set("╔╗╚╝═║")
+LOGO_GRADIENT = (189, 183, 147, 141, 105, 99)   # pale glint -> deep violet
+LOGO_EDGE = 60                                  # dark bevel / shadow
+LOGO_RULE = 99
+LOGO_ACCENT = 141
+
+
+def _paint(row: str, color: int) -> str:
+    """Colour one logo row: body in the gradient colour, bevel edges in the shadow colour."""
+    if not USE_COLOR:
+        return row
+    out, current = [c_bold], None
+    for ch in row:
+        want = LOGO_EDGE if ch in _EDGE_CHARS else color
+        if not ch.isspace() and want != current:
+            out.append(_fg256(want))
+            current = want
+        out.append(ch)
+    return "".join(out) + c_reset
+
+
+def build_banner() -> str:
+    wide = shutil.get_terminal_size((80, 24)).columns >= 70
+    lines = [""]
+    if wide:
+        rows = [f"{_SHARD[i]}  {''.join(_GLYPHS[ch][i] for ch in 'OBSIDIAN')}" for i in range(6)]
+        lines += [" " + _paint(r, LOGO_GRADIENT[i]) for i, r in enumerate(rows)]
+        rule = "━" * 22
+        lines.append(f" {' ' * 10}{_fg256(LOGO_RULE)}{rule}{c_reset}{c_bold}  S H E L L  {c_reset}"
+                     f"{_fg256(LOGO_RULE)}{rule}{c_reset}")
+        sub_indent, tag_indent = " " * 17, " " * 22
+    else:
+        lines += [" " + _paint(r, c) for r, c in zip(_COMPACT, (183, 105))]
+        sub_indent = tag_indent = " "
+    lines.append(f"{c_dim}{sub_indent}Autonomous SysAdmin & Security Terminal Agent{c_reset}")
+    lines.append(f"{_fg256(LOGO_ACCENT)}{c_italic}{tag_indent}Know the command before you run it.{c_reset}")
+    return "\n".join(lines) + "\n"
+
 
 _ANSI_SEQ = re.compile(r"\033\[[0-9;]*[A-Za-z]")
 
@@ -707,7 +768,7 @@ class Agent:
 
 # ───────────────────────────── REPL ─────────────────────────────
 def print_session_header(t: dict) -> None:
-    print(BANNER)
+    print(build_banner())
     sep = f" {c_dim}│{c_reset} "
     pkg_str = ", ".join(t["package_managers"]) or "none detected"
     who = f"{c_red}{c_bold}root{c_reset}" if t["is_root"] else t["user"]
@@ -722,11 +783,11 @@ def print_session_header(t: dict) -> None:
     print(f" {line1}")
     print(f" {sep.join(parts)}")
     print(f"{c_dim} Describe a task in plain English. Commands: help · clear · reset · exit (Ctrl+D){c_reset}")
-    print(f"{c_cyan}{'─' * 68}{c_reset}\n")
+    print(f"{_fg256(LOGO_RULE)}{'─' * 68}{c_reset}\n")
 
 
 def print_help() -> None:
-    print(f"{c_cyan}LogLens Commands:{c_reset}")
+    print(f"{_fg256(LOGO_ACCENT)}{c_bold} Obsidian Shell commands:{c_reset}")
     print("  • Describe any sysadmin task, e.g. 'kill whatever is on port 8080'")
     print("  • Follow-ups work: 'now do the same for 9090'")
     print("  • 'reset' forgets conversation context   • 'clear' refreshes the screen")
@@ -756,7 +817,7 @@ def setup_readline() -> None:
 def repl(agent: Agent, telemetry: dict) -> None:
     setup_readline()
     print_session_header(telemetry)
-    prompt = rl_safe(f"{c_bold}{c_cyan}loglens{c_reset} {c_green}❯{c_reset} ")
+    prompt = rl_safe(f"{c_bold}{_fg256(LOGO_ACCENT)}obsh{c_reset} {c_green}❯{c_reset} ")
     while True:
         try:
             line = input(prompt).strip()
@@ -770,7 +831,7 @@ def repl(agent: Agent, telemetry: dict) -> None:
             continue
         cmd = line.lower()
         if cmd in ("exit", "quit", ":q"):
-            print(f"{c_dim}Exiting LogLens AI.{c_reset}")
+            print(f"{c_dim}Exiting Obsidian Shell.{c_reset}")
             break
         if cmd == "clear":
             os.system("clear")
@@ -788,10 +849,10 @@ def repl(agent: Agent, telemetry: dict) -> None:
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(prog="agent.py", description="LogLens AI - sysadmin & security copilot")
+    ap = argparse.ArgumentParser(prog="obsh", description="Obsidian Shell - sysadmin & security copilot")
     ap.add_argument("query", nargs="*", help="task in plain English (omit for interactive mode)")
     ap.add_argument("-n", "--dry-run", action="store_true", help="show the proposed command, never execute it")
-    ap.add_argument("-m", "--model", help="model to try first (default list: LOGLENS_MODELS env or built-in)")
+    ap.add_argument("-m", "--model", help="model to try first (default list: OBSH_MODELS env or built-in)")
     ap.add_argument("--no-color", action="store_true", help="disable colors")
     return ap.parse_args()
 
